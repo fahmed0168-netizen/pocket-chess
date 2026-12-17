@@ -10,9 +10,9 @@ struct Handle { HANDLE h=nullptr;~Handle(){if(h && h!=INVALID_HANDLE_VALUE)Close
 static std::string uci(Move m){std::string s=square(m.from)+square(m.to);if(m.prom)s+=" pnbrqk"[m.prom];return s;}
 static std::string clean(std::string t){if(t.size()>120)t.resize(120);for(char& c:t)if((unsigned char)c<32)c=' ';return t;}
 struct Uci {
- Handle input,output,process,thread,group;std::string buffer;const std::atomic<bool>& cancel;
- explicit Uci(const std::atomic<bool>& c):cancel(c){}
- ~Uci(){if(!process.h)return;if(group.h) {TerminateJobObject(group,1);}else TerminateProcess(process,1);}
+ Handle input,output,process,thread,group;std::string buffer;const std::atomic<bool>* cancel=nullptr;
+ bool cancelled() const{return cancel && cancel->load();}
+ ~Uci(){if(!process.h)return;if(group.h) {TerminateJobObject(group,1);}else TerminateProcess(process,1);WaitForSingleObject(process,750);}
  bool start(const std::wstring& path){
   SECURITY_ATTRIBUTES attr{sizeof(attr),nullptr,TRUE};Handle r,w;
   if(!CreatePipe(&r.h,&input.h,&attr,8192) || !CreatePipe(&output.h,&w.h,&attr,8192))return false;
@@ -35,19 +35,19 @@ struct Uci {
  }
  bool send(const std::string& text){
   // Writes run on a separate cancellable thread. An unresponsive engine may never drain stdin.
-  if(cancel)return false;
+  if(cancelled())return false;
   std::atomic<bool> done{false};bool ok=false;
   auto data=text+"\n";HANDLE gate=CreateEventW(nullptr,TRUE,FALSE,nullptr);if(!gate)return false;
   std::thread writer([&]{DWORD n=0;SetEvent(gate);ok=WriteFile(input,data.data(),(DWORD)data.size(),&n,nullptr) && n==data.size();done=true;});
   WaitForSingleObject(gate,50);CloseHandle(gate);
   auto stop=Mono::now()+std::chrono::milliseconds(240);
-  while(!done && !cancel && Mono::now()<stop)Sleep(3);
+  while(!done && !cancelled() && Mono::now()<stop)Sleep(3);
   if(!done){if(group.h)TerminateJobObject(group,1);CancelSynchronousIo(writer.native_handle());}
-  writer.join();return ok && !cancel;
+  writer.join();return ok && !cancelled();
  }
  bool until(const std::string& key,int ms,std::function<void(std::string)> visit){
   auto deadline=Mono::now()+std::chrono::milliseconds(ms);
-  while(!cancel && Mono::now()<deadline){
+  while(!cancelled() && Mono::now()<deadline){
    auto newline=buffer.find('\n');if(newline!=std::string::npos){auto s=buffer.substr(0,newline);buffer.erase(0,newline+1);if(!s.empty() && s.back()=='\r')s.pop_back();std::istringstream words(s);std::string first;words>>first;visit(std::move(s));if(first==key)return true;continue;}
    if(buffer.size()>65536)return false;
    DWORD avail=0,n=0;if(!PeekNamedPipe(output,nullptr,0,nullptr,&avail,nullptr))return false;
@@ -57,11 +57,20 @@ struct Uci {
  }
 };
 struct Opt {std::string name;int low=0,high=0;bool found=false;};
-External uciEngine(std::wstring path,std::shared_ptr<UciInfo> info){return [path=std::move(path),info=std::move(info)](const Game& g,int l,bool analysis,const std::atomic<bool>& cancel,std::string& error){
- Result r;Uci u(cancel);std::string name="External UCI engine",author="Not reported";Opt skill,elo;std::string limit,threads,hash;
- auto fail=[&](const char *s){if(!cancel)error=std::string(s)+" Built-in engine selected.";return r;};
- if(!u.start(path))return fail("Could not launch the UCI engine.");
- if(!u.send("uci") || !u.until("uciok",1600,[&](std::string line){
+struct Backend {
+ std::mutex lock;std::unique_ptr<Uci> link;Opt skill,elo;std::string limit,threads,hash,name,author,lastGame;
+ int level=-1;bool warmed=false;
+};
+External uciEngine(std::wstring path,std::shared_ptr<UciInfo> info){return [path=std::move(path),info=std::move(info), state=std::make_shared<Backend>()](const Game& g,int l,bool analysis,const std::atomic<bool>& cancel,std::string& error){
+ Result r;std::unique_lock<std::mutex> lock(state->lock,std::defer_lock);
+ while(!lock.try_lock()){if(cancel)return r;Sleep(8);}if(cancel)return r;
+ auto fail=[&](const char *s){state->link.reset();if(!cancel)error=std::string(s)+" Built-in engine selected.";return r;};
+ bool fresh=!state->link;
+ if(fresh){state->link=std::make_unique<Uci>();state->skill={};state->elo={};state->limit.clear();state->threads.clear();state->hash.clear();state->level=-1;state->warmed=false;state->lastGame.clear();state->name="External UCI engine";state->author="Not reported";}
+ auto& u=*state->link;u.cancel=&cancel;
+ auto& name=state->name;auto& author=state->author;auto& skill=state->skill;auto& elo=state->elo;auto& limit=state->limit;auto& threads=state->threads;auto& hash=state->hash;
+ if(fresh && !u.start(path))return fail("Could not launch the UCI engine.");
+ if(fresh && (!u.send("uci") || !u.until("uciok",3600,[&](std::string line){
   if(line.rfind("id name ",0)==0)name=clean(line.substr(8));
   if(line.rfind("id author ",0)==0)author=clean(line.substr(10));
   if(line.rfind("option name ",0)!=0)return;
@@ -75,23 +84,26 @@ External uciEngine(std::wstring path,std::shared_ptr<UciInfo> info){return [path
   if(lower=="uci_elo")elo={n,lo,hi,true};
   if(lower=="threads" && lo<=1 && hi>=1)threads=n;
   if(lower=="hash" && lo<=16 && hi>=16)hash=n;
- }))return fail("No UCI handshake from the selected engine.");
+ })))return fail("No UCI handshake from the selected engine.");
  bool limited=!limit.empty() && elo.found;
  auto spin=[&](const Opt& o){return o.low+(o.high-o.low)*l/5;};
  auto option=[&](const std::string& n,const std::string& v){return u.send("setoption name "+n+" value "+v);};
  std::string str="No standard strength option reported";
- if(!threads.empty())option(threads,"1");if(!hash.empty())option(hash,"16");
- if(limited){option(limit,"true");option(elo.name,std::to_string(spin(elo)));str="UCI Elo "+std::to_string(spin(elo));}
- else if(skill.found){option(skill.name,std::to_string(spin(skill)));str="Skill "+std::to_string(spin(skill));}
+ if(fresh && !threads.empty())option(threads,"1");if(fresh && !hash.empty())option(hash,"16");
+ if(limited){if(state->level!=l){option(limit,"true");option(elo.name,std::to_string(spin(elo)));}str="UCI Elo "+std::to_string(spin(elo));}
+ else if(skill.found){if(state->level!=l)option(skill.name,std::to_string(spin(skill)));str="Skill "+std::to_string(spin(skill));}
  {std::lock_guard<std::mutex> guard(info->lock);info->name=name;info->author=author;info->strength=str;}
- if(!u.send("ucinewgame") || !u.send("isready") || !u.until("readyok",950,[](std::string){}))return fail("The UCI engine did not become ready.");
- auto base=g.positions[0].fen();std::string cmd=base==start().fen()?"position startpos":"position fen "+base;
+ state->level=l;auto base=g.positions[0].fen();
+ if((state->lastGame!=base || g.played.empty()) && !u.send("ucinewgame"))return fail("The UCI engine did not accept a new game.");
+ state->lastGame=base;
+ if(!u.send("isready") || !u.until("readyok",fresh?3000:950,[](std::string){}))return fail("The UCI engine did not become ready.");
+ std::string cmd=base==start().fen()?"position startpos":"position fen "+base;
  if(!g.played.empty()){cmd+=" moves";for(auto m:g.played)cmd+=' '+uci(m);}
  // Oversized imported games exceed an anonymous pipe's safe line size. Fall back to the current FEN.
  if(cmd.size()>7000)cmd="position fen "+g.pos().fen();
  const int times[]={80,150,240,400,650,950};int budget=analysis?900:times[l];std::string best;
  const int side=g.pos().side;
- if(!u.send(cmd) || !u.send("go movetime "+std::to_string(budget)) || !u.until("bestmove",budget+950,[&](std::string line){
+ if(!u.send(cmd) || !u.send("go movetime "+std::to_string(budget)) || !u.until("bestmove",budget+(state->warmed?1250:4500),[&](std::string line){
   std::istringstream s(line);std::string token;s>>token;
   if(token=="bestmove"){s>>best;return;}if(token!="info")return;
   int cp=r.cp,d=r.depth;uint64_t n=r.nodes;bool mate=r.mate;std::string pv;
@@ -103,6 +115,6 @@ External uciEngine(std::wstring path,std::shared_ptr<UciInfo> info){return [path
  }))return fail("The UCI engine stopped responding.");
  for(auto m:g.pos().legal())if(uci(m)==best){r.move=m;break;}
  if(!r.move)return fail("The UCI engine returned no legal move.");
- return r;
+ state->warmed=true;u.cancel=nullptr;return r;
  };}
 }
