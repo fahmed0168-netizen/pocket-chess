@@ -1,0 +1,6 @@
+*.exe
+*.apk
+*.idsig
+*.jks
+*.keystore
+*.zip

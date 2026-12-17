@@ -1,0 +1,4 @@
+Chessnut chess pieces by Alexis Luengas.
+Original source: https://github.com/LexLuengas/chessnut-pieces
+Copy used for the embedded art: https://github.com/lichess-org/lila/tree/master/public/piece/chessnut
+Licensed under Apache License 2.0 (LICENSE.txt). The app rasterizes the original SVG files.
